@@ -138,6 +138,7 @@ def test_password_prompt_never_shows_typed_text(rig):
     rig.type("hunter2")
     assert "hunter2" not in rig.line()
     rig.tick(6.0)                            # predictions eventually expire
+    assert not rig.p.keys
     rig.type("\r")
     assert all("hunter" not in line for line in rig.term.display)
 
@@ -155,11 +156,21 @@ def test_misprediction_is_corrected(rig):
     rig.type("x")
     assert rig.line() == "$ ex"
     rig.server(b"Q")                         # the server did something else
-    rig.tick(0.1)                            # after a short grace period ...
+    rig.tick(0.3)                            # after a short grace period ...
     assert rig.line() == "$ eQ"              # ... the screen shows the truth
     assert not rig.p.keys
     rig.type("y")
     assert rig.line() == "$ eQ"              # and we're cautious again
+
+
+def test_an_untrusted_guess_is_dropped_without_waiting(rig):
+    rig.confident(rtt=0.3)
+    rig.type("\r")
+    rig.server(b"\x1b[2J\x1b[5;1Hline one", dt=0.3)   # an editor starts
+    rig.type("b")                            # moves the cursor there, prints nothing
+    rig.server(b"\x1b[5;6H", dt=0.3)
+    rig.tick(0.1)
+    assert not rig.p.keys                    # so the next key starts afresh
 
 
 def test_split_echo_is_not_a_misprediction(rig):
@@ -171,6 +182,88 @@ def test_split_echo_is_not_a_misprediction(rig):
     rig.server(b"o\b\b", dt=0.01)
     assert rig.line() == "$ ecXho"
     assert not rig.p.keys and rig.p.epoch == rig.p.confirmed_epoch
+
+
+# What is on screen is only given up on when a link as slow as this one has
+# had the time to show otherwise.
+
+STATUS = b"\x1b7\x1b[10;1Hworking\x1b8"     # something else on screen changes
+
+
+def test_the_rest_of_a_split_echo_may_take_longer_on_a_slow_link(rig):
+    rig.confident(rtt=0.3)
+    rig.type("cho")
+    rig.server(b"cho", dt=0.3)
+    rig.type(LEFT + LEFT)
+    rig.server(b"\b\b", dt=0.3)
+    rig.type("X")
+    rig.server(b"Xh", dt=0.3)                # the echo arrives in two pieces,
+    rig.tick(0.4)                            # the second one sent again
+    assert rig.line() == "$ ecXho" and rig.p.keys
+    rig.server(b"o\b\b", dt=0.1)
+    assert rig.line() == "$ ecXho"
+    assert not rig.p.keys and rig.p.epoch == rig.p.confirmed_epoch
+
+
+def test_misprediction_on_a_slow_link_is_corrected(rig):
+    rig.confident(rtt=0.3)
+    rig.type("x")
+    rig.server(b"Q", dt=0.3)
+    rig.tick(0.5)
+    assert rig.line() == "$ ex"              # twice the round trip ...
+    rig.tick(0.2)
+    assert rig.line() == "$ eQ"              # ... and no more
+
+
+def test_a_late_echo_is_waited_for(rig):
+    rig.confident(rtt=0.3)
+    rig.type("c")
+    for _ in range(4):
+        rig.server(STATUS, dt=0.2)           # the keystroke had to be sent again
+    assert rig.line() == "$ ec" and rig.p.keys
+    rig.server(b"c", dt=0.2)
+    assert not rig.p.keys and rig.p.epoch == rig.p.confirmed_epoch
+
+
+def test_a_keystroke_the_server_ignores_is_taken_off(rig):
+    rig.confident(rtt=0.3)
+    rig.type("c")
+    for _ in range(7):
+        rig.server(STATUS, dt=0.2)
+    assert rig.line() == "$ e" and not rig.p.keys
+
+
+def test_a_keystroke_the_server_ignores_is_taken_off_on_a_fast_link_too(rig):
+    rig.confident(rtt=0.05)
+    rig.type("c")
+    for _ in range(7):
+        rig.server(STATUS, dt=0.15)          # a slow spinner is not a stalled link
+    assert rig.line() == "$ e" and not rig.p.keys
+
+
+def test_predictions_stay_while_the_link_is_stalled(rig):
+    rig.confident(rtt=0.3)
+    rig.type("cho")
+    rig.tick(8.0)                            # nothing gets through ...
+    assert rig.line() == "$ echo"
+    rig.server(STATUS, dt=0.0)               # ... then what was sent before it did
+    assert rig.line() == "$ echo" and rig.p.keys
+    rig.server(b"cho", dt=0.3)
+    assert not rig.p.keys and rig.p.epoch == rig.p.confirmed_epoch
+    rig.type("x")                            # that one echo was no measure of the link:
+    rig.server(b"Q", dt=0.3)
+    rig.tick(1.0)
+    assert rig.line() == "$ echoQ"           # a wrong guess still goes as quickly
+
+
+def test_timeout_takes_predictions_off_a_silent_server(make_rig):
+    rig = make_rig(timeout=2.0).confident()
+    rig.type("c")
+    rig.tick(1.9)
+    assert rig.line() == "$ ec"
+    assert rig.p.next_deadline(rig.now) == pytest.approx(0.1)
+    rig.tick(0.2)
+    assert rig.line() == "$ e" and not rig.p.keys
 
 
 def test_predictions_follow_scrolling(make_rig):

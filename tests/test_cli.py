@@ -7,6 +7,7 @@ def test_command_runs_as_given():
     opts, cmd = parse_args(["ssh", "-p", "2222", "user@host"])
     assert cmd == ["ssh", "-p", "2222", "user@host"]
     assert opts["predict"] == "adaptive" and opts["mark"] == "underline"
+    assert opts["timeout"] == 10
 
 
 def test_options_before_command():
@@ -19,6 +20,11 @@ def test_options_after_command_belong_to_it():
     opts, cmd = parse_args(["ssh", "--mark=grey", "host"])
     assert cmd == ["ssh", "--mark=grey", "host"]
     assert opts["mark"] == "underline"
+
+
+def test_timeout():
+    opts, cmd = parse_args(["--timeout=2.5", "ssh", "host"])
+    assert opts["timeout"] == 2.5 and cmd == ["ssh", "host"]
 
 
 def test_no_underline_alias():
@@ -37,7 +43,9 @@ def test_double_dash_ends_options():
 
 
 @pytest.mark.parametrize("argv", [["--mark=bold", "h"], ["--predict=sometimes", "h"], [], ["--exec"],
-                                  ["-p", "2222", "host"]])
+                                  ["-p", "2222", "host"], ["--timeout=soon", "h"],
+                                  ["--timeout=0", "h"], ["--timeout=-1", "h"],
+                                  ["--timeout=nan", "h"], ["--timeout=inf", "h"]])
 def test_bad_arguments_exit(argv):
     with pytest.raises(SystemExit):
         parse_args(argv)

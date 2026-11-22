@@ -102,3 +102,17 @@ def test_typing_continues_while_a_frame_is_half_drawn(rig):
     assert rig.line(ROW) == "> echo"
     rig.server(ink("echo"))
     assert not rig.p.keys and rig.p.epoch == rig.p.confirmed_epoch
+
+
+def test_a_frame_may_take_its_time_on_a_slow_link(rig):
+    rig.confident(ink(""), ink("e"), rtt=0.3)
+    rig.type("c")
+    frame = ink("ec")
+    half = frame.index(b"\x1b[7m")
+    rig.server(frame[:half], dt=0.3)         # the drawn cursor isn't there yet
+    rig.type("h")
+    rig.tick(0.4)
+    assert rig.line(ROW) == "> ech" and block(rig) == [(ROW, 5)]
+    rig.server(frame[half:], dt=0.01)
+    rig.server(ink("ech"), dt=0.3)
+    assert not rig.p.keys and rig.p.epoch == rig.p.confirmed_epoch

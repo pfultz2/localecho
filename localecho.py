@@ -15,6 +15,10 @@ Options (must come before the command):
     --mark=STYLE     how to show characters the server hasn't echoed yet:
                      underline (default), grey, or none.  Once the echo
                      arrives the character is redrawn normally.
+    --timeout=SECS   how long a typed character stays on screen while the
+                     server says nothing at all, as when the link stalls
+                     (default 10).  It is taken off sooner once the server
+                     shows something else.
     --debug=FILE     append a log of prediction decisions to FILE.
 
 Any interactive client whose echo comes back over a slow link can be
@@ -488,8 +492,10 @@ class Key:
 
 
 class Predictor:
-    HARD_TIMEOUT = 5.0       # give up on an unconfirmed prediction
-    GRACE = 0.05             # wait this long for the rest of a split echo
+    TIMEOUT = 10.0           # give up on a prediction the server is silent about
+    TENTATIVE_TIMEOUT = 5.0  # ... or sooner, on one that isn't trusted yet
+    GRACE = 0.05             # wait at least this long for the rest of a split echo
+    RESEND = 0.25            # what TCP adds to a round trip before sending a packet again
     DSR_TIMEOUT = 1.0        # stop waiting for an answer to our cursor query
     DSR_FORGET = 5.0         # ... and stop expecting one at all
     STRING_TIMEOUT = 5.0     # give up on an unfinished string sequence, as tmux does
@@ -497,11 +503,12 @@ class Predictor:
     MARKS = {"underline": b"\x1b[4m", "grey": b"\x1b[90m", "none": b""}
     MOVES = {b"\x1b[D": -1, b"\x1bOD": -1, b"\x1b[C": 1, b"\x1bOC": 1}
 
-    def __init__(self, rows, cols, mode="adaptive", mark="underline"):
+    def __init__(self, rows, cols, mode="adaptive", mark="underline", timeout=TIMEOUT):
         self.screen = ShadowScreen(cols, rows)
         self.stream = ShadowStream(self.screen)
         self.mode = mode
         self.mark = self.MARKS[mark]
+        self.timeout = timeout
         self.messages = None     # where log() puts what it has to say, if anywhere
         self.keys = []
         self.epoch = 1
@@ -521,6 +528,8 @@ class Predictor:
         self.dsr_sent = []              # (when, fed then) of cursor queries not yet answered
         self.dsr_tries = 0
         self.mismatch_since = None
+        self.heard = float("-inf")      # when the server last sent anything
+        self.resumed = float("-inf")    # ... after a silence long enough to be a stall
         self.block = None        # (fed, candidates) for the cursor the application draws
         self.caret = None        # its cell, when the pending keys are typed at it
 
@@ -537,6 +546,9 @@ class Predictor:
         The shadow screen gets only complete sequences; while the terminal
         is in the middle of one, we draw nothing."""
         out = self._hide() + data
+        if now - self.heard > self._slack() + self.RESEND:
+            self.resumed = now                  # (anything shorter can't make a key late)
+        self.heard = now
         safe, self.held = split_safe(self.held + data)
         if self.held[1:2] not in STRING_KINDS:
             self.string_since = None
@@ -693,20 +705,65 @@ class Predictor:
                         self.log("mismatch: cursor=%s row=%r keys=%s" % (
                             cur, "".join(self._cell(y, x) for x in range(min(sc.columns, 40))),
                             [(k.kind, k.head, k.bcur, k.ecur) for k in self.keys]))
-            elif now - self.keys[0].t > self._late():
+            elif now - self._due_since() > self._late():
                 self._reset("keystroke had no visible effect")
             else:
                 self.mismatch_since = None
         if not self.keys:
             self.blocked = False
 
+    # How long to go on believing in the pending keystrokes.  Giving up on
+    # trusted ones that were right is what the user notices: the text
+    # vanishes until the echo arrives, and whatever is typed until then is
+    # predicted from a screen without that echo, so it is rejected too.
+    # The slower the link, the longer that lasts, so for trusted keystrokes
+    # every wait allows for the link's slack.  Ones not trusted yet aren't
+    # on screen, and the sooner a wrong guess among them is dropped (a
+    # command key in vim, say), the sooner the next one can earn trust.
+
+    def _trusted(self):
+        """Has an echo confirmed the epoch of the pending keystrokes?"""
+        return bool(self.keys) and self.keys[0].epoch <= self.confirmed_epoch
+
+    def _slack(self):
+        """How far behind a slow link may fall without it meaning anything:
+        two round trips, about what a lost packet costs (TCP sends it again
+        after a round trip and RESEND)."""
+        return 2 * (self.srtt or 0.0)
+
     def _late(self):
+        """How old a keystroke may be before output that doesn't show it
+        counts against it."""
         if self.srtt is None:
             return 1.0
+        if self._trusted():
+            return self.srtt + self._slack() + self.RESEND
         return max(2.5 * self.srtt, self.srtt + 0.08)
 
+    def _due_since(self):
+        """When to count the oldest keystroke's age from.  After a stall,
+        the first output to get through was sent before the keystrokes
+        typed during it arrived."""
+        t = self.keys[0].t
+        return max(t, self.resumed) if self._trusted() else t
+
+    def _grace(self):
+        """How long output that contradicts the predictions may stand: the
+        rest of the echo may be on its way."""
+        return max(self.GRACE, self._slack()) if self._trusted() else self.GRACE
+
+    def _timeout(self):
+        """How long the server may say nothing at all."""
+        return self.timeout if self._trusted() else min(self.timeout, self.TENTATIVE_TIMEOUT)
+
     def _sample_rtt(self, rtt):
-        self.srtt = rtt if self.srtt is None else 0.875 * self.srtt + 0.125 * rtt
+        if self.srtt is None:
+            self.srtt = rtt
+        else:
+            # An echo held up by a stall is no measure of the link, and
+            # every wait above goes by this: count it as merely late.
+            rtt = min(rtt, self.srtt + self._slack() + self.RESEND)
+            self.srtt = 0.875 * self.srtt + 0.125 * rtt
         if self.mode == "adaptive":
             if self.srtt > 0.030:
                 self.showing = True
@@ -715,7 +772,9 @@ class Predictor:
 
     def _reset(self, why):
         if self.keys:
-            self.log("reset: %s (%d pending)" % (why, len(self.keys)))
+            self.log("reset: %s (%d pending, round trip %s)" % (
+                why, len(self.keys),
+                "unknown" if self.srtt is None else "%d ms" % (self.srtt * 1000)))
         self.keys.clear()
         self.epoch += 1
         self.blocked = False
@@ -970,9 +1029,9 @@ class Predictor:
     def next_deadline(self, now):
         waits = []
         if self.keys:
-            waits.append(self.keys[0].t + self.HARD_TIMEOUT - now)
+            waits.append(self.keys[0].t + self._timeout() - now)
         if self.mismatch_since is not None:
-            waits.append(self.mismatch_since + self.GRACE - now)
+            waits.append(self.mismatch_since + self._grace() - now)
         if self.string_since is not None:
             waits.append(self.string_since + self.STRING_TIMEOUT - now)
         return max(0.0, min(waits)) if waits else None
@@ -986,10 +1045,10 @@ class Predictor:
             self.held, self.string_since = b"", None
             out = self._lose_track("string sequence never finished", now)
         changed = False
-        if self.mismatch_since is not None and now - self.mismatch_since >= self.GRACE:
+        if self.mismatch_since is not None and now - self.mismatch_since >= self._grace():
             self._reset("server did something else")
             changed = True
-        if self.keys and now - self.keys[0].t >= self.HARD_TIMEOUT:
+        if self.keys and now - self.keys[0].t >= self._timeout():
             self._reset("timed out")
             changed = True
         return out + (self._render() if changed else b"")
@@ -1108,8 +1167,7 @@ class Predictor:
         sc = self.screen
         desired, dcur = {}, None
         # _can_draw isn't free, so only ask once a trusted key could be drawn.
-        if (self.keys and self.keys[0].epoch <= self.confirmed_epoch
-                and self._can_draw()):
+        if self._trusted() and self._can_draw():
             for k in self.keys:
                 if k.epoch > self.confirmed_epoch:
                     break                        # not trusted yet
@@ -1201,7 +1259,8 @@ def query_cursor(timeout=1.0):
 
 
 def parse_args(argv):
-    opts = {"predict": "adaptive", "mark": "underline", "debug": None}
+    opts = {"predict": "adaptive", "mark": "underline", "debug": None,
+            "timeout": Predictor.TIMEOUT}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -1215,6 +1274,13 @@ def parse_args(argv):
                 sys.exit("localecho: --mark must be underline, grey or none")
         elif a == "--no-underline":
             opts["mark"] = "none"
+        elif a.startswith("--timeout="):
+            try:
+                opts["timeout"] = float(a.split("=", 1)[1])
+            except ValueError:
+                opts["timeout"] = 0.0
+            if not 0 < opts["timeout"] < float("inf"):
+                sys.exit("localecho: --timeout must be a number of seconds above 0")
         elif a.startswith("--debug="):
             opts["debug"] = a.split("=", 1)[1]
         elif a == "--exec":
@@ -1334,7 +1400,8 @@ def main():
         if opts["predict"] != "never":
             # The command starts up meanwhile; its output waits in the pty.
             pos, leftover = query_cursor()
-            p = Predictor(rows, cols, mode=opts["predict"], mark=opts["mark"])
+            p = Predictor(rows, cols, mode=opts["predict"], mark=opts["mark"],
+                          timeout=opts["timeout"])
             if pos is None:
                 write_all(1, b"\x1b[H\x1b[2J")
                 pos = (0, 0)

@@ -19,8 +19,8 @@ class Rig:
     test, which lets each test play the role of the remote shell.
     """
 
-    def __init__(self, rows=24, cols=80, mark="underline", mode="always"):
-        self.p = Predictor(rows, cols, mode=mode, mark=mark)
+    def __init__(self, rows=24, cols=80, mark="underline", mode="always", **options):
+        self.p = Predictor(rows, cols, mode=mode, mark=mark, **options)
         self.term = Terminal(cols, rows)
         self.term_stream = ShadowStream(self.term)
         self.now = 100.0
@@ -62,11 +62,12 @@ class Rig:
     def cursor(self):
         return (self.term.cursor.y, self.term.cursor.x)
 
-    def confident(self, prompt=b"$ ", echo=b"e"):
-        """Show a prompt and confirm one echo, so later predictions display."""
+    def confident(self, prompt=b"$ ", echo=b"e", rtt=0.1):
+        """Show a prompt and confirm one echo, so later predictions display.
+        The echo takes `rtt`, which is the round trip measured from then on."""
         self.server(prompt)
         self.type("e")
-        self.server(echo)
+        self.server(echo, dt=rtt)
         return self
 
 
