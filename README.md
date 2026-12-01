@@ -6,7 +6,7 @@ server echoes them back) while the session itself stays a normal session of
 that command.
 
 ```
-pip install .
+pip install localecho
 localecho ssh user@host
 localecho --mark=grey et user@host
 localecho kubectl exec -it mypod -- bash
