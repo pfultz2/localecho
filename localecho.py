@@ -20,6 +20,7 @@ Options (must come before the command):
                      (default 10).  It is taken off sooner once the server
                      shows something else.
     --debug=FILE     append a log of prediction decisions to FILE.
+    -v, --version    show the version and exit.
 
 Any interactive client whose echo comes back over a slow link can be
 wrapped: ssh, et, docker or kubectl exec -it, telnet, a serial console.
@@ -52,6 +53,8 @@ drawn while the cursor line looks like a password prompt.
 
 Requires: pip install pyte
 """
+
+__version__ = "0.2.1"
 
 import copy
 import errno
@@ -1290,6 +1293,9 @@ def parse_args(argv):
             break
         elif a in ("-h", "--help"):
             print(__doc__)
+            sys.exit(0)
+        elif a in ("-v", "--version"):
+            print("localecho %s" % __version__)
             sys.exit(0)
         elif a.startswith("-"):
             sys.exit("localecho: unknown option %s (options go before the command, see --help)" % a)

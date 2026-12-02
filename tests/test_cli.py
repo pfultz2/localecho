@@ -1,5 +1,6 @@
 import pytest
 
+import localecho
 from localecho import parse_args
 
 
@@ -40,6 +41,21 @@ def test_exec_is_still_accepted():
 def test_double_dash_ends_options():
     _, cmd = parse_args(["--", "--mark=grey"])
     assert cmd == ["--mark=grey"]
+
+
+@pytest.mark.parametrize("argv", [["-v"], ["--version"], ["--version", "ssh", "host"]])
+def test_version(argv, capsys):
+    with pytest.raises(SystemExit) as e:
+        parse_args(argv)
+    assert e.value.code == 0
+    assert capsys.readouterr().out == "localecho %s\n" % localecho.__version__
+
+
+def test_version_flag_after_command_belongs_to_it():
+    _, cmd = parse_args(["ssh", "-v", "host"])
+    assert cmd == ["ssh", "-v", "host"]
+    _, cmd = parse_args(["--", "-v"])
+    assert cmd == ["-v"]
 
 
 @pytest.mark.parametrize("argv", [["--mark=bold", "h"], ["--predict=sometimes", "h"], [], ["--exec"],
