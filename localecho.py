@@ -117,6 +117,20 @@ IGNORED_C0_RE = re.compile(rb"[\x00-\x06\x10-\x1a\x1c-\x1f]")
 KEY_SEQ_RE = re.compile(rb"\x1b(?:\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|O[\x40-\x7e])")
 CPR_RE = re.compile(rb"\x1b\[(\d+);(\d+)R")
 PASTE_END = b"\x1b[201~"
+# Output that changes nothing on the screen but what it writes over: text,
+# cursor movement, colours, erasing, a few modes, window titles and the
+# like.  (Its text and line feeds may still scroll, which the shadow screen
+# notices.)  What we have drawn elsewhere can stay up while it goes by.
+# Not erasing the whole screen, though: some terminals do that by scrolling
+# it off the top, and our drawing would go into the scrollback with it.
+INERT_RE = re.compile(
+    rb"(?:[\x07-\x0a\x0d-\x0f\x20-\x7e\x80-\xc1\xc3-\xff]+"
+    rb"|\xc2(?![\x80-\x9f])"                            # (not a C1 control)
+    rb"|\x1b(?:[78=>\\DEM]|[()][0AB]"
+    rb"|\[(?:[0-9;]*[A-HKXa-fnr`]|[01]?J|[0-9;:]*m|[0-9]*(?:[ST]| q)|[su]"
+    rb"|\?(?:(?:12?|7|25|100[0-6]|1015|2004|2026)(?:;|(?=[hl])))+[hl])"
+    rb"|\](?:[0-8]|1[0-9]|52|133)(?:;[^\x07\x18\x1a\x1b]*)?(?:\x07|\x1b\\)))*"
+)
 # Anything in bulk output that the fast path below can't skip over.
 NOT_SKIPPABLE_RE = re.compile(rb"\x1b(?!\[[0-9;:]*m)|[\x00-\x06\x0b\x0c\x0e-\x1a\x1c-\x1f]")
 PASSWORD_RE = re.compile(
@@ -251,7 +265,8 @@ class PenCursor(Cursor):
 
 class ShadowScreen(pyte.Screen):
     def __init__(self, columns, lines):
-        self.scroll_count = 0
+        self.scroll_count = 0       # lines the whole screen has scrolled up
+        self.moved = None           # (top, bottom): rows whose text moved any other way
         self._last_char = ""
         super().__init__(columns, lines)
 
@@ -261,7 +276,7 @@ class ShadowScreen(pyte.Screen):
         self.savepoints = []
         self.g1_charset = cs.LAT1_MAP   # as in xterm; pyte defaults to line drawing
         self._main = None
-        self.region_scrolled = True
+        self.rows_moved()
 
     @property
     def in_alt(self):
@@ -283,7 +298,7 @@ class ShadowScreen(pyte.Screen):
             if save:
                 self.restore_cursor()
         self.dirty.update(range(self.lines))
-        self.region_scrolled = True
+        self.rows_moved()
 
     # A terminal has one saved cursor, not pyte's stack: saving again
     # replaces it, and restoring doesn't use it up.  Nor does it save
@@ -365,9 +380,19 @@ class ShadowScreen(pyte.Screen):
         if modes:
             super().reset_mode(*modes, **kwargs)
 
-    # Track scrolling so predictions can move with the text.
+    # Track scrolling so predictions can move with the text, and needn't
+    # mind text that scrolls somewhere else (in another tmux pane, say).
     def _region(self):
         return self.margins or Margins(0, self.lines - 1)
+
+    def rows_moved(self, top=0, bottom=None):
+        """Note that rows top..bottom (by default, all of them) no longer
+        hold the text they did."""
+        if bottom is None:
+            bottom = self.lines - 1
+        if self.moved:
+            top, bottom = min(top, self.moved[0]), max(bottom, self.moved[1])
+        self.moved = (top, bottom)
 
     def index(self):
         top, bottom = self._region()
@@ -375,12 +400,13 @@ class ShadowScreen(pyte.Screen):
             if (top, bottom) == (0, self.lines - 1):
                 self.scroll_count += 1
             else:
-                self.region_scrolled = True
+                self.rows_moved(top, bottom)
         super().index()
 
     def reverse_index(self):
-        if self.cursor.y == self._region().top:
-            self.region_scrolled = True
+        top, bottom = self._region()
+        if self.cursor.y == top:
+            self.rows_moved(top, bottom)
         super().reverse_index()
 
     def _scroll(self, count, y, step):
@@ -544,11 +570,22 @@ class Predictor:
 
     # ---- server output ---------------------------------------------------
     def on_output(self, data, now):
-        """Pass server output through, with our drawing lifted off first.
+        """Pass server output through, with our drawing out of its way.
 
         The shadow screen gets only complete sequences; while the terminal
         is in the middle of one, we draw nothing."""
-        out = self._hide() + data
+        sc = self.screen
+        # Both ways of getting out of the way, worked out while the shadow
+        # screen is still what the terminal shows under our drawing: taking
+        # it all off, or only putting the cursor back where the server
+        # left it (rewriting a cell is the only way into a pending wrap).
+        lift = self.lift()
+        back = b"" if self.cursor_at is None else goto((sc.cursor.y, sc.cursor.x))
+        stays = bool(self.shown) and not self.held and (
+            self.cursor_at is None or sc.cursor.x < sc.columns)
+        stale = list(self.shown)
+        self.shown.clear()
+        self.cursor_at = None
         if now - self.heard > self._slack() + self.RESEND:
             self.resumed = now                  # (anything shorter can't make a key late)
         self.heard = now
@@ -560,19 +597,41 @@ class Predictor:
         if safe:
             self._feed(safe)
             self._evaluate(now)
-        return out + self._render()
+            if stays and not self.held and self._undisturbed(data, stale):
+                # Nothing to flicker: what is still wanted is drawn again
+                # in place, and the rest is taken off only now.
+                return back + data + self._render(stale)
+        return lift + data + self._render()
+
+    def _undisturbed(self, data, cells):
+        """Did output `data`, which the shadow screen has just been fed,
+        leave alone what we have drawn in `cells`, other than by writing
+        over it?  Then that didn't have to come off the screen first."""
+        sc = self.screen
+        # (match() goes as far as it can in one pass; fullmatch() would try
+        # every way of dividing up the text before giving up.)
+        if sc.scroll_count or INERT_RE.match(data).end() < len(data):
+            return False
+        if sc.moved:
+            top, bottom = sc.moved
+            return not any(top <= y <= bottom for y, _x in cells)
+        return True
 
     def _feed(self, data):
         sc = self.screen
         sc.scroll_count = 0
-        sc.region_scrolled = False
+        sc.moved = None
         data = self._fast_forward(data)
         self.stream.feed(IGNORED_C0_RE.sub(b"", OUT_TOKEN_RE.sub(self._token, data)))
         self.fed += 1
-        if sc.region_scrolled:
-            if self.keys:
-                self._reset("screen switched or region scrolled")
-        elif sc.scroll_count:
+        if sc.moved:
+            # Only the rows the pending keystrokes are on matter: another
+            # tmux pane may scroll as it likes.  (If the whole screen
+            # scrolled as well, there is no telling which came first.)
+            top, bottom = sc.moved
+            if any(top <= k.bcur[0] <= bottom + sc.scroll_count for k in self.keys):
+                return self._reset("screen switched or region scrolled")
+        if sc.scroll_count:
             self._shift(-sc.scroll_count)
 
     def _fast_forward(self, data):
@@ -599,7 +658,7 @@ class Predictor:
         start = max(head.rfind(b"\x1b[0m"), head.rfind(b"\x1b[m"), 0)
         sgr = b"".join(map(self._token, OUT_TOKEN_RE.finditer(head, start)))
         self.stream.feed(b"\r" + b"\n" * rows + sgr)
-        sc.region_scrolled = True
+        sc.rows_moved()
         return tail
 
     def _token(self, m):
@@ -1166,7 +1225,10 @@ class Predictor:
         self.cursor_at = None
         return out
 
-    def _render(self):
+    def _render(self, stale=()):
+        """Bytes that make the screen show the trusted predictions.  The
+        cells in `stale` may still hold drawing of ours that isn't in
+        `shown` any more."""
         sc = self.screen
         desired, dcur = {}, None
         # _can_draw isn't free, so only ask once a trusted key could be drawn.
@@ -1194,6 +1256,9 @@ class Predictor:
                 continue                         # already looks right
             out += goto(pos) + style + mark + text.encode()
             self.shown[pos] = want
+        for pos in stale:
+            if pos not in self.shown:
+                out += self._restore_cell(pos)
         shadow_cur = (sc.cursor.y, sc.cursor.x)
         # A hidden cursor stays put: the application draws its own.
         target = shadow_cur if sc.cursor.hidden else dcur or shadow_cur
@@ -1239,6 +1304,36 @@ def write_all(fd, data):
             select.select([], [fd], [])
             continue
         view = view[n:]
+
+
+GATHER = 0.002      # how long to wait for the rest of an escape sequence
+GATHER_MAX = 65536  # ... and how much to put together
+
+
+def rest_of_sequence(fd, data):
+    """`data` plus, if it ends in the middle of an escape sequence, what
+    comes next from fd, as long as it comes at once.
+
+    A read ends wherever it likes (a pty on macOS hands output over 1024
+    bytes at a time), and half a sequence is no use to the terminal, while
+    we can't draw until the rest has gone by.  That rest is normally right
+    behind, so having both in hand saves taking the predictions off the
+    screen in between."""
+    held = split_safe(data)[1]
+    deadline = time.monotonic() + GATHER
+    while held and len(data) < GATHER_MAX:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            break
+        try:
+            more = os.read(fd, 65536)
+        except OSError:
+            break                       # the caller's next read will tell
+        if not more:
+            break
+        data += more
+        held = split_safe(held + more)[1]
+    return data
 
 
 def query_cursor(timeout=1.0):
@@ -1452,6 +1547,8 @@ def main():
                     data = b""
                 if not data:
                     break
+                if pred.pred is not None:
+                    data = rest_of_sequence(master, data)
                 write_all(1, pred.on_output(data, now))
             if 0 in ready:
                 data = os.read(0, 4096)

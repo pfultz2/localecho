@@ -1,8 +1,13 @@
 """Output parsing: partial sequences, pen tracking, sanitising."""
+import os
+import threading
+import time
+
 import pytest
 
-from localecho import (MAX_PEN, Predictor, ShadowScreen, ShadowStream, char_style, sgr_resets,
-                       split_safe)
+import localecho
+from localecho import (MAX_PEN, Predictor, ShadowScreen, ShadowStream, char_style,
+                       rest_of_sequence, sgr_resets, split_safe)
 from pyte.screens import Char
 
 
@@ -33,6 +38,49 @@ from pyte.screens import Char
 ])
 def test_split_safe(data, safe, held):
     assert split_safe(data) == (safe, held)
+
+
+@pytest.fixture
+def pipe():
+    r, w = os.pipe()
+    yield r, w
+    for fd in (r, w):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def test_a_read_ending_inside_a_sequence_gets_the_rest(pipe):
+    r, w = pipe
+    os.write(w, b"1mred")
+    assert rest_of_sequence(r, b"plain\x1b[3") == b"plain\x1b[31mred"
+
+
+def test_a_sequence_in_more_than_two_pieces(pipe, monkeypatch):
+    monkeypatch.setattr(localecho, "GATHER", 10.0)      # however slow this machine is
+    r, w = pipe
+    os.write(w, b";5")
+    threading.Timer(0.01, os.write, (w, b";208mx\xe2\x94")).start()
+    threading.Timer(0.03, os.write, (w, b"\x82")).start()
+    assert rest_of_sequence(r, b"\x1b[38") == b"\x1b[38;5;208mx\xe2\x94\x82"
+
+
+def test_complete_output_is_not_held_up(pipe):
+    r, w = pipe
+    os.write(w, b"later")
+    assert rest_of_sequence(r, b"\x1b[31mred") == b"\x1b[31mred"
+    assert os.read(r, 100) == b"later"
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_the_rest_of_a_sequence_is_not_waited_for_long(pipe, closed):
+    r, w = pipe
+    if closed:
+        os.close(w)                         # the command has gone
+    started = time.monotonic()
+    assert rest_of_sequence(r, b"abc\x1b[3") == b"abc\x1b[3"
+    assert time.monotonic() - started < 0.5
 
 
 def test_char_style_round_trips_common_attributes():

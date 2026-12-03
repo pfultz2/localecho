@@ -85,6 +85,36 @@ def test_drawn_cursor_like_claude_code(sessions):
     assert "got:echo aYQc" in pred.lines()
 
 
+def watch_line(s, y):
+    """Every state line y of the screen goes through from now on, as a
+    terminal that might repaint after any byte would show it."""
+    seen = []
+    feed = s.stream.feed
+
+    def feed_slowly(data):
+        for byte in data:
+            feed(bytes([byte]))
+            row = s.screen.buffer[y]
+            text = "".join(row[x].data for x in range(30)).rstrip()
+            if not seen or seen[-1] != text:
+                seen.append(text)
+    s.stream.feed = feed_slowly
+    return seen
+
+
+@pytest.mark.parametrize("kind", ["scroll", "redraw"])
+def test_typed_text_stays_put_while_another_pane_is_busy(sessions, kind):
+    s = ready_shell(sessions(cmd=[sys.executable, os.path.join(HERE, "panes.py"), kind]))
+    seen = watch_line(s, 19)
+    for ch in "cho steady":
+        s.send(ch, FAST)
+    assert seen[-1] == "$ echo steady"          # drawn before the last echoes came
+    s.pump(SETTLE)
+    assert s.line(0).startswith("output") and s.line(19) == "$ echo steady"
+    # Never a character less than the moment before: nothing flickered.
+    assert all(b.startswith(a) for a, b in zip(seen, seen[1:])), seen
+
+
 def test_predictions_are_marked_until_echoed(sessions):
     s = ready_shell(sessions(extra=["--mark=grey"]))
     for ch in "cho hi":
