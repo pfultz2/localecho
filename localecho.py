@@ -579,13 +579,11 @@ class Predictor:
         # screen is still what the terminal shows under our drawing: taking
         # it all off, or only putting the cursor back where the server
         # left it (rewriting a cell is the only way into a pending wrap).
-        lift = self.lift()
         back = b"" if self.cursor_at is None else goto((sc.cursor.y, sc.cursor.x))
         stays = bool(self.shown) and not self.held and (
             self.cursor_at is None or sc.cursor.x < sc.columns)
         stale = list(self.shown)
-        self.shown.clear()
-        self.cursor_at = None
+        lift = self._hide()
         if now - self.heard > self._slack() + self.RESEND:
             self.resumed = now                  # (anything shorter can't make a key late)
         self.heard = now
@@ -1219,7 +1217,7 @@ class Predictor:
         return bytes(out)
 
     def _hide(self, relative=False):
-        """Take our drawing off the screen, and forget it."""
+        """Forget our drawing.  Returns what takes it off the screen."""
         out = self.lift(relative)
         self.shown.clear()
         self.cursor_at = None
