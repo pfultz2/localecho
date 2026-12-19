@@ -54,7 +54,7 @@ drawn while the cursor line looks like a password prompt.
 Requires: pip install pyte
 """
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 import copy
 import errno
